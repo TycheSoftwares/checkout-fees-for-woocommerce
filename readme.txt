@@ -3,8 +3,8 @@ Contributors: tychesoftwares
 Donate link: https://www.paypal.me/TycheSoftwares
 Tags: woocommerce, payment, gateway, fee, discount
 Requires at least: 4.4
-Tested up to: 7.1
-Stable tag: 3.3.0
+Tested up to: 7.2
+Stable tag: 3.4.0
 Requires PHP: 7.4
 License: GNU General Public License v3.0
 License URI: http://www.gnu.org/licenses/gpl-3.0.html
@@ -199,6 +199,14 @@ For a complete feature comparison, see the Lite vs Pro comparison page.
 This plugin communicates with our tracking server to send usage data **only** if the user has explicitly opted in to usage tracking. For detailed information about what is tracked, please refer to our [usage tracking documentation](https://www.tychesoftwares.com/docs/payment-gateway-based-fees-and-discounts-for-woocommerce/usage-trackings-payment-gateways/).
 
 == Changelog ==
+
+= 3.4.0 - 14/12/2026 =
+* Fix - Payment gateway fees are incorrectly applied to manually created orders when a coupon is applied, even though the Coupons Rule is set to “Only if no coupons applied” on the classic checkout page.
+* Fix - Paid orders can still have their totals modified by switching payment gateways on the “Pay for Order” page.
+* Fix - Credit Card fees continue to be applied when a customer switches to ACH Direct Debit using saved payment methods, instead of applying the configured ACH fees.
+* Fix - Incorrect CSS class (woocommercePriceamount) is generated for the payment gateway fee amount on the frontend.
+* Fix - Order totals are displayed incorrectly on the “Pay for Order” page compared to the checkout page when the Germanized for WooCommerce plugin is active.
+* Fix - Stripe Express Checkout options (Google Pay and Apple Pay) buttons refresh twice when the plugin is active.
 
 = 3.3.0 - 10/09/2026 =
 * Fix - Fatal error on the product page when the [alg_show_checkout_fees_full_info] shortcode is added to a product's description and changes are made via the REST API.
