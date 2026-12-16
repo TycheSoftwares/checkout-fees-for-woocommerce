@@ -89,6 +89,14 @@ class Checkout_Fees {
 	public $fees_added_2 = array();
 
 	/**
+	 * Exact names of the fees this plugin added to the cart in the current calculation.
+	 * Used to tag the resulting order fee items (_pgbf_fee) at checkout.
+	 *
+	 * @var string[]
+	 */
+	public $cart_fee_names = array();
+
+	/**
 	 * Last fee added.
 	 *
 	 * @var string
@@ -115,6 +123,14 @@ class Checkout_Fees {
 	 * @var string
 	 */
 	public $last_known_current_gateway = '';
+
+	/**
+	 * Gateway the cart fees were last calculated for during this request.
+	 * Null when cart fees have not been calculated in this request.
+	 *
+	 * @var string|null
+	 */
+	public $cart_fee_gateway = null;
 
 	/**
 	 * Convert a value to boolean (handles both bool and 'yes'/'no' strings).
@@ -155,6 +171,11 @@ class Checkout_Fees {
 
 			// Stripe Optimized Checkout Suite (OCS) / UPE compatibility: capture.
 			add_action( 'woocommerce_checkout_update_order_review', array( $this, 'capture_stripe_apm_type_from_update_checkout' ) );
+			// Remember which Stripe sub-method the fees were calculated for, then verify it against the real charge.
+			add_action( 'woocommerce_checkout_create_order', array( $this, 'record_stripe_fee_gateway' ), 10 );
+			// Tag fee items created from this plugin's cart fees (classic and Store API checkout).
+			add_action( 'woocommerce_checkout_create_order_fee_item', array( $this, 'tag_order_fee_item' ), 10, 4 );
+			add_action( 'wc_gateway_stripe_process_response', array( $this, 'verify_stripe_fee_gateway' ), 10, 2 );
 		}
 	}
 
@@ -200,8 +221,142 @@ class Checkout_Fees {
 			}
 		}
 		if ( ! empty( $posted['stripe_apm_type'] ) ) {
-			WC()->session->set( 'pgbf_stripe_apm_type', sanitize_text_field( wp_unslash( $posted['stripe_apm_type'] ) ) );
+			WC()->session->set( 'pgbf_stripe_apm_type', $this->sanitize_stripe_apm_type( wp_unslash( $posted['stripe_apm_type'] ) ) );
 		}
+	}
+
+	/**
+	 * Stripe payment method types (card, sepa_debit, klarna, ...) enabled in the Stripe gateway.
+	 * Returns null when the list cannot be determined (Stripe not active / legacy checkout).
+	 *
+	 * @return string[]|null
+	 */
+	private function get_stripe_enabled_apm_types() {
+		static $types = false;
+		if ( false !== $types ) {
+			return $types;
+		}
+		$types = null;
+		if ( WC()->payment_gateways() ) {
+			$gateways = WC()->payment_gateways()->payment_gateways();
+			if ( isset( $gateways['stripe'] ) && method_exists( $gateways['stripe'], 'get_upe_enabled_payment_method_ids' ) ) {
+				try {
+					$types = array_map( 'strval', (array) $gateways['stripe']->get_upe_enabled_payment_method_ids() );
+				} catch ( \Throwable $e ) {
+					$types = null;
+				}
+			}
+		}
+		return $types;
+	}
+
+	/**
+	 * Sanitize a client supplied Stripe payment method type and accept it only when
+	 * that type is enabled in the Stripe gateway. Anything else falls back to ''
+	 * (the default "stripe" gateway fees).
+	 *
+	 * @param mixed $apm_type Raw value.
+	 * @return string
+	 */
+	public function sanitize_stripe_apm_type( $apm_type ) {
+		$apm_type = is_string( $apm_type ) ? sanitize_key( $apm_type ) : '';
+		if ( '' === $apm_type ) {
+			return '';
+		}
+		$enabled = $this->get_stripe_enabled_apm_types();
+		if ( is_array( $enabled ) && ! in_array( $apm_type, $enabled, true ) ) {
+			return '';
+		}
+		return $apm_type;
+	}
+
+	/**
+	 * Mark order fee items that originate from this plugin's cart fees so they can be
+	 * safely replaced later (pay-for-order recalculation) without touching other fees.
+	 *
+	 * @param \WC_Order_Item_Fee $item    Order fee item.
+	 * @param string             $fee_key Cart fee key.
+	 * @param object             $fee     Cart fee.
+	 * @param \WC_Order          $order   Order.
+	 */
+	public function tag_order_fee_item( $item, $fee_key, $fee, $order ) {
+		if ( $item instanceof \WC_Order_Item_Fee && in_array( $item->get_name(), $this->cart_fee_names, true ) ) {
+			$item->update_meta_data( '_pgbf_fee', 'yes' );
+		}
+	}
+
+	/**
+	 * Store, on the order, the Stripe fee gateway (e.g. stripe or stripe_sepa_debit) that
+	 * the order's fees were calculated for, so it can be verified against the real charge.
+	 *
+	 * @param \WC_Order $order Order.
+	 */
+	public function record_stripe_fee_gateway( $order ) {
+		if ( ! $order instanceof \WC_Order ) {
+			return;
+		}
+		if ( 'stripe' !== $order->get_payment_method() ) {
+			$order->delete_meta_data( '_pgbf_stripe_fee_gateway' );
+			return;
+		}
+		$order->update_meta_data( '_pgbf_stripe_fee_gateway', $this->resolve_stripe_apm_gateway( 'stripe' ) );
+	}
+
+	/**
+	 * Compare the Stripe sub-method used for fee calculation with the payment method type
+	 * Stripe actually charged. On mismatch (where fees are configured), flag the order and
+	 * put it on hold so the merchant can review it before fulfilment.
+	 *
+	 * @param object    $response Stripe charge object.
+	 * @param \WC_Order $order    Order.
+	 */
+	public function verify_stripe_fee_gateway( $response, $order ) {
+		if ( ! $order instanceof \WC_Order || ! is_object( $response ) || '' !== (string) $order->get_meta( '_pgbf_fee_gateway_mismatch', true ) ) {
+			return;
+		}
+		$expected = (string) $order->get_meta( '_pgbf_stripe_fee_gateway', true );
+		$type     = isset( $response->payment_method_details->type ) ? sanitize_key( $response->payment_method_details->type ) : '';
+		if ( '' === $expected || '' === $type ) {
+			return;
+		}
+
+		$actual     = ( 'card' === $type ) ? 'stripe' : 'stripe_' . $type;
+		$candidates = array( $actual );
+		if ( 'card' === $type ) {
+			$candidates[] = 'stripe_card';
+			if ( ! empty( $response->payment_method_details->card->wallet->type ) ) {
+				$candidates[] = 'stripe_' . sanitize_key( $response->payment_method_details->card->wallet->type );
+			}
+		}
+		if ( in_array( $expected, $candidates, true ) ) {
+			return;
+		}
+
+		// Only relevant when at least one of the two sub-methods has fees configured.
+		$has_fees = false;
+		foreach ( array( $expected, $actual ) as $gateway_id ) {
+			$settings = Settings::gateway( $gateway_id );
+			if ( ! empty( $settings['fee_1']['enabled'] ) || ! empty( $settings['fee_2']['enabled'] ) ) {
+				$has_fees = true;
+			}
+		}
+		if ( ! $has_fees ) {
+			return;
+		}
+
+		$order->update_meta_data( '_pgbf_fee_gateway_mismatch', $expected . ' => ' . $actual );
+		$note = sprintf(
+			/* translators: 1: gateway used for fee calculation, 2: gateway actually charged by Stripe */
+			__( 'Payment gateway fees were calculated for "%1$s" but Stripe charged the customer using "%2$s". Please review the order total before fulfilling it.', 'checkout-fees-for-woocommerce' ),
+			$expected,
+			$actual
+		);
+		if ( apply_filters( 'pgbf_hold_order_on_stripe_fee_mismatch', true, $order, $expected, $actual ) && $order->has_status( array( 'processing', 'completed' ) ) ) {
+			$order->update_status( 'on-hold', $note );
+		} else {
+			$order->add_order_note( $note );
+		}
+		$order->save();
 	}
 
 	/**
@@ -521,13 +676,15 @@ class Checkout_Fees {
 			if ( WC()->session ) {
 				WC()->session->set( 'pgbf_stripe_apm_type', $apm_type );
 			}
-		} elseif ( ! empty( $_REQUEST['stripe_apm_type'] ) ) { // phpcs:ignore
-			$apm_type = sanitize_text_field( wp_unslash( $_REQUEST['stripe_apm_type'] ) ); // phpcs:ignore
+		} elseif ( ! empty( $_REQUEST['wc_stripe_selected_upe_payment_type'] ) || ! empty( $_REQUEST['stripe_apm_type'] ) ) { // phpcs:ignore
+			// Prefer the type the Stripe gateway itself will record for the order, then the plugin's hint.
+			$raw      = ! empty( $_REQUEST['wc_stripe_selected_upe_payment_type'] ) ? $_REQUEST['wc_stripe_selected_upe_payment_type'] : $_REQUEST['stripe_apm_type']; // phpcs:ignore
+			$apm_type = $this->sanitize_stripe_apm_type( wp_unslash( $raw ) );
 			if ( WC()->session ) {
 				WC()->session->set( 'pgbf_stripe_apm_type', $apm_type );
 			}
 		} elseif ( WC()->session ) {
-			$apm_type = WC()->session->get( 'pgbf_stripe_apm_type', '' );
+			$apm_type = $this->sanitize_stripe_apm_type( WC()->session->get( 'pgbf_stripe_apm_type', '' ) );
 		}
 		if ( '' === $apm_type || 'card' === $apm_type ) {
 			return $default_gateway;
@@ -542,6 +699,8 @@ class Checkout_Fees {
 	 * @param WC_Cart $the_cart Cart object.
 	 */
 	public function add_gateways_fees( $the_cart ) {
+		// WooCommerce rebuilds cart fees on every calculation, so start a fresh list.
+		$this->cart_fee_names = array();
 		if ( ! function_exists( 'WC' ) || ! method_exists( WC(), 'payment_gateways' ) || null === WC()->payment_gateways() ) {
 			return;
 		}
@@ -550,7 +709,9 @@ class Checkout_Fees {
 			return;
 		}
 
-		$current_gateway = apply_filters( 'alg_wc_add_default_gateway_on_cart', $this->get_current_gateway() );
+		$fee_gateway            = $this->get_current_gateway();
+		$this->cart_fee_gateway = $fee_gateway;
+		$current_gateway        = apply_filters( 'alg_wc_add_default_gateway_on_cart', $fee_gateway );
 		if ( ! $current_gateway ) {
 			return;
 		}
@@ -632,6 +793,7 @@ class Checkout_Fees {
 					);
 				} else {
 					WC()->cart->add_fee( $global_title, $global_fee );
+					$this->cart_fee_names[] = $global_title;
 					$this->fees_added[]   = $global_title;
 					$this->last_fee_added = $global_title;
 				}
@@ -650,6 +812,7 @@ class Checkout_Fees {
 			}
 			if ( ! empty( $merged_fee ) ) {
 				WC()->cart->add_fee( $merged_fee['title'], $merged_fee['value'], $merged_fee['taxable'], $merged_fee['tax_class'] );
+				$this->cart_fee_names[] = $merged_fee['title'];
 				$this->fees_added[]   = $merged_fee['title'];
 				$this->last_fee_added = $merged_fee['title'];
 			}
@@ -1198,6 +1361,7 @@ class Checkout_Fees {
 				} else {
 					$fee_text = $this->recheck_fee_title( $args['fee_text'], $fees );
 					WC()->cart->add_fee( $fee_text, $final_fee_to_add, $taxable, $tax_class_name );
+					$this->cart_fee_names[] = $fee_text;
 					$this->fees_added[]   = $args['fee_text'];
 					$this->last_fee_added = $args['fee_text'];
 				}
@@ -1214,6 +1378,7 @@ class Checkout_Fees {
 				} else {
 					$fee_text_2 = $this->recheck_fee_title( $args['fee_text_2'], $fees );
 					WC()->cart->add_fee( $fee_text_2, $final_fee_to_add_2, $taxable, $tax_class_name );
+					$this->cart_fee_names[] = $fee_text_2;
 					$this->fees_added_2[]   = $args['fee_text_2'];
 					$this->last_fee_added_2 = $args['fee_text_2'];
 				}

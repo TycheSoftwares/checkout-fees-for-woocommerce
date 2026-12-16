@@ -104,6 +104,7 @@ class Api_Settings extends Api_Base {
 		$defaults = $this->get_defaults();
 		$merged   = $this->deep_merge( $defaults, is_array( $saved ) ? $saved : array() );
 
+		$merged                             = $this->prepare_settings_for_response( $merged );
 		$merged['_pgbf_gateway_configured'] = $this->is_any_gateway_configured();
 
 		return $this->success( $merged );
@@ -157,13 +158,24 @@ class Api_Settings extends Api_Base {
 
 		$sanitised = $this->sanitize_settings( $incoming );
 		$existing  = get_option( self::OPTION_KEY, array() );
-		$merged    = $this->smart_merge( is_array( $existing ) ? $existing : array(), $sanitised );
+		$existing  = is_array( $existing ) ? $existing : array();
+
+		// The UI only ever receives the masked API key. If it is sent back unchanged, keep the stored key.
+		if ( isset( $sanitised['bin_apis']['neutrinoapi']['api_key'] ) ) {
+			$stored_key = (string) ( $existing['bin_apis']['neutrinoapi']['api_key'] ?? '' );
+			if ( '' !== $stored_key && $sanitised['bin_apis']['neutrinoapi']['api_key'] === $this->mask_secret( $stored_key ) ) {
+				$sanitised['bin_apis']['neutrinoapi']['api_key'] = $stored_key;
+			}
+		}
+
+		$merged = $this->smart_merge( $existing, $sanitised );
+		unset( $merged['license'] );
 
 		update_option( self::OPTION_KEY, $merged, false );
 
 		do_action( 'pgbf_pro_settings_saved', $merged, $incoming );
 
-		return $this->success( $merged );
+		return $this->success( $this->prepare_settings_for_response( $merged ) );
 	}
 
 	/**
@@ -387,13 +399,38 @@ class Api_Settings extends Api_Base {
 					'show_bank_name' => false,
 				),
 			),
-			'license' => array(
-				'key'              => '',
-				'status'           => 'inactive',
-				'expires'          => '',
-				'activations_left' => '',
-			),
 		);
+	}
+
+	/**
+	 * Mask a secret so only its last 4 characters are visible.
+	 *
+	 * @param string $value Secret value.
+	 * @return string
+	 */
+	private function mask_secret( string $value ): string {
+		if ( '' === $value ) {
+			return '';
+		}
+		$visible = strlen( $value ) > 8 ? substr( $value, -4 ) : '';
+		return str_repeat( '*', strlen( $value ) - strlen( $visible ) ) . $visible;
+	}
+
+	/**
+	 * Remove keys that do not belong to the Lite settings and mask secrets
+	 * before settings are returned over REST.
+	 *
+	 * @param array $settings Settings array.
+	 * @return array
+	 */
+	private function prepare_settings_for_response( array $settings ): array {
+		unset( $settings['license'] );
+
+		if ( isset( $settings['bin_apis']['neutrinoapi']['api_key'] ) ) {
+			$settings['bin_apis']['neutrinoapi']['api_key'] = $this->mask_secret( (string) $settings['bin_apis']['neutrinoapi']['api_key'] );
+		}
+
+		return $settings;
 	}
 
 	/**
