@@ -176,6 +176,9 @@ class Plugin_Deactivation {
 			return false;
 		}
 
+		// The modal template and reason texts are rendered as HTML in wp-admin; never trust remote markup.
+		$data = $this->sanitize_remote_data( $data );
+
 		wp_localize_script(
 			'tyche_plugin_deactivation_' . $this->plugin_short_name,
 			'tyche_plugin_deactivation_' . $this->plugin_short_name . '_js',
@@ -191,13 +194,86 @@ class Plugin_Deactivation {
 	}
 
 	/**
+	 * Recursively sanitize the deactivation data received from the remote server.
+	 * Markup needed by the modal (form controls, layout) is kept; scripts and
+	 * event-handler attributes are removed.
+	 *
+	 * @param mixed $data Remote data.
+	 * @return mixed
+	 */
+	private function sanitize_remote_data( $data ) {
+		if ( is_array( $data ) ) {
+			$clean = array();
+			foreach ( $data as $key => $value ) {
+				$clean[ $key ] = $this->sanitize_remote_data( $value );
+			}
+			return $clean;
+		}
+		if ( is_string( $data ) ) {
+			return wp_kses( $data, $this->get_remote_allowed_html() );
+		}
+		if ( is_int( $data ) || is_float( $data ) || is_bool( $data ) || is_null( $data ) ) {
+			return $data;
+		}
+		return '';
+	}
+
+	/**
+	 * Allowed HTML for the remote deactivation modal.
+	 *
+	 * @return array
+	 */
+	private function get_remote_allowed_html() {
+		static $allowed = null;
+		if ( null !== $allowed ) {
+			return $allowed;
+		}
+		$common  = array(
+			'class'   => true,
+			'id'      => true,
+			'style'   => true,
+			'title'   => true,
+			'data-*'  => true,
+			'aria-*'  => true,
+			'role'    => true,
+		);
+		$allowed = wp_kses_allowed_html( 'post' );
+		foreach ( array( 'input', 'textarea', 'button', 'select', 'option', 'label', 'form' ) as $tag ) {
+			$allowed[ $tag ] = array_merge(
+				isset( $allowed[ $tag ] ) ? $allowed[ $tag ] : array(),
+				$common,
+				array(
+					'type'        => true,
+					'name'        => true,
+					'value'       => true,
+					'placeholder' => true,
+					'checked'     => true,
+					'selected'    => true,
+					'disabled'    => true,
+					'rows'        => true,
+					'for'         => true,
+				)
+			);
+		}
+		foreach ( array( 'div', 'span', 'ul', 'li', 'p', 'a', 'h1', 'h2', 'h3', 'h4', 'strong', 'em', 'img' ) as $tag ) {
+			$allowed[ $tag ] = array_merge( isset( $allowed[ $tag ] ) ? $allowed[ $tag ] : array(), $common );
+		}
+		return $allowed;
+	}
+
+	/**
 	 * Called after the user has submitted his reason for deactivating the plugin.
 	 *
 	 * @since  1.1
 	 */
 	public function tyche_plugin_deactivation_submit_action() {
 
-		if ( ! wp_verify_nonce( $_POST['nonce'], 'tyche_plugin_deactivation_submit_action' ) || ! isset( $_POST['reason_id'] ) || ! isset( $_POST['reason_text'] ) || ! isset( $_POST['plugin_short_name'] ) || ! isset( $_POST['plugin_name'] ) ) { // phpcs:ignore
+		if ( ! current_user_can( 'activate_plugins' ) ) {
+			wp_send_json_error( 0, 403 );
+		}
+
+		$nonce = isset( $_POST['nonce'] ) ? sanitize_text_field( wp_unslash( $_POST['nonce'] ) ) : '';
+		if ( ! wp_verify_nonce( $nonce, 'tyche_plugin_deactivation_submit_action' ) || ! isset( $_POST['reason_id'] ) || ! isset( $_POST['reason_text'] ) || ! isset( $_POST['plugin_short_name'] ) || ! isset( $_POST['plugin_name'] ) ) {
 			wp_send_json_error( 0 );
 		}
 

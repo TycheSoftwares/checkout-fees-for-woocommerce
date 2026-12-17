@@ -91,11 +91,29 @@ class CF_Plugin_Tracking {
 	 * @since 2.9.0
 	 */
 	public static function ts_reset_tracking_setting() {
-		if ( isset( $_GET ['ts_action'] ) && 'reset_tracking' == $_GET ['ts_action'] ) { // phpcs:ignore
-			Plugin_Tracking::reset_tracker_setting( 'pgbf_lite' );
-			$ts_url = remove_query_arg( 'ts_action' );
-			wp_safe_redirect( $ts_url );
+		if ( ! isset( $_GET['ts_action'] ) || 'reset_tracking' !== $_GET['ts_action'] ) { // phpcs:ignore WordPress.Security.NonceVerification.Recommended
+			return;
 		}
+		if ( ! current_user_can( 'manage_woocommerce' ) ) {
+			return;
+		}
+		check_admin_referer( 'pgbf_lite_reset_tracking' );
+
+		Plugin_Tracking::reset_tracker_setting( 'pgbf_lite' );
+		wp_safe_redirect( remove_query_arg( array( 'ts_action', '_wpnonce' ) ) );
+		exit;
+	}
+
+	/**
+	 * URL that resets the usage-tracking setting (nonce protected).
+	 *
+	 * @return string
+	 */
+	public static function get_reset_tracking_url() {
+		return wp_nonce_url(
+			add_query_arg( 'ts_action', 'reset_tracking', admin_url( 'admin.php?page=wc-settings&tab=payment-gateway-fees-for-woocommerce' ) ),
+			'pgbf_lite_reset_tracking'
+		);
 	}
 
 	/**
