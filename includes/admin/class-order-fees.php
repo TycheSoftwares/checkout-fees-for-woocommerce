@@ -82,6 +82,7 @@ class Checkout_Order_Fees {
 			$this->do_merge_fees = Settings::general( 'merge_all_fees', false );
 
 			add_action( 'wc_ajax_update_fees', array( $this, 'update_checkout_fees_ajax' ) );
+			add_action( 'woocommerce_before_pay_action', array( $this, 'recalculate_fees_before_pay' ), 20 );
 			add_filter( 'alg_wc_add_gateways_fees', array( $this, 'alc_wc_deposits_for_wc_compatibility' ), 10, 2 );
 			add_action( 'woocommerce_before_save_order_items', array( $this, 'alg_wc_cf_update_order_fees' ), PHP_INT_MAX, 2 );
 			add_action( 'woocommerce_order_item_fee_after_calculate_taxes', array( $this, 'alg_wc_order_item_fee_after_calculate_taxes' ), 10, 2 );
@@ -197,6 +198,25 @@ class Checkout_Order_Fees {
 				'fragments' => $woocommerce_order_pay,
 			)
 		);
+	}
+
+	/**
+	 * Recalculate fees when the Pay for Order form is submitted, so the amount charged
+	 * does not depend on what the earlier preview request claimed.
+	 *
+	 * @param WC_Order $order Order object.
+	 */
+	public function recalculate_fees_before_pay( $order ) {
+		$payment_method = Stripe_Payment_Type::submitted_gateway();
+		if ( '' === $payment_method || ! $order->needs_payment() || ! apply_filters( 'alg_wc_add_gateways_fees', true, $order ) ) {
+			return;
+		}
+		if ( Stripe_Payment_Type::is_unverified() ) {
+			wc_add_notice( Stripe_Payment_Type::error_message(), 'error' );
+			return;
+		}
+		$this->remove_fees( $order );
+		$this->add_gateways_fees( $order, Stripe_Payment_Type::gateway_for_submission( $payment_method ) );
 	}
 
 	/**
