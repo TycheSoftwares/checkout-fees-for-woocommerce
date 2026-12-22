@@ -144,11 +144,21 @@ class Plugin_Tracking {
 	}
 
 	/**
+	 * Capability required to see the tracking notice and to change the usage-tracking choice.
+	 *
+	 * @param string $plugin_short_name Plugin short name.
+	 * @return string
+	 */
+	public static function get_capability( $plugin_short_name ) {
+		return (string) apply_filters( $plugin_short_name . '_tracking_capability', 'manage_woocommerce' );
+	}
+
+	/**
 	 * Called when the dismiss icon is clicked on the notice.
 	 */
 	public function dismiss_notice() {
 		$nonce = isset( $_POST['tracking_notice'] ) ? sanitize_text_field( wp_unslash( $_POST['tracking_notice'] ) ) : '';
-		if ( is_user_logged_in() && current_user_can( 'manage_woocommerce' ) && wp_verify_nonce( $nonce, 'tracking_notice' ) ) {
+		if ( is_user_logged_in() && current_user_can( self::get_capability( $this->plugin_short_name ) ) && wp_verify_nonce( $nonce, 'tracking_notice' ) ) {
 			update_option( $this->plugin_short_name . '_allow_tracking', 'dismissed' );
 			$this->send_tracking_data();
 		}
@@ -220,7 +230,7 @@ class Plugin_Tracking {
 	 */
 	public function init_tracker() {
 
-		if ( ! isset( $_GET[ $this->plugin_short_name . '_tracker_nonce' ] ) || ! current_user_can( 'manage_woocommerce' ) ) {
+		if ( ! isset( $_GET[ $this->plugin_short_name . '_tracker_nonce' ] ) || ! current_user_can( self::get_capability( $this->plugin_short_name ) ) ) {
 			return;
 		}
 
@@ -239,6 +249,11 @@ class Plugin_Tracking {
 	 * Displays the HTML template for displaying the prompt for enabling tracking.
 	 */
 	public function display_tracker_html_template() {
+
+		// Only show the notice to users who can act on it.
+		if ( ! current_user_can( self::get_capability( $this->plugin_short_name ) ) ) {
+			return;
+		}
 
 		$current_screen = get_current_screen();
 

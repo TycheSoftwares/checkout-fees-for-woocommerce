@@ -168,8 +168,9 @@ class Api_Settings extends Api_Base {
 			}
 		}
 
+		// sanitize_settings() never accepts a 'license' section, so Lite cannot write licence data.
+		// Any licence stored by the Pro plugin in this shared option is preserved by the merge.
 		$merged = $this->smart_merge( $existing, $sanitised );
-		unset( $merged['license'] );
 
 		update_option( self::OPTION_KEY, $merged, false );
 
