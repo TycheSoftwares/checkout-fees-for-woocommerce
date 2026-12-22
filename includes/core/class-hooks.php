@@ -19,6 +19,7 @@ if ( ! defined( 'ABSPATH' ) ) {
 	exit;
 }
 use Automattic\WooCommerce\Utilities\OrderUtil;
+require_once __DIR__ . '/class-stripe-payment-type.php';
 
 /**
  * Core checkout fee calculation class.
@@ -153,6 +154,8 @@ class Checkout_Fees {
 
 			add_action( 'woocommerce_checkout_update_order_meta', array( &$this, 'add_order_meta_fees' ), 11 );
 
+			// Verify the Stripe payment type on the server while an order is being paid.
+			Stripe_Payment_Type::init();
 			// Stripe Optimized Checkout Suite (OCS) / UPE compatibility: capture.
 			add_action( 'woocommerce_checkout_update_order_review', array( $this, 'capture_stripe_apm_type_from_update_checkout' ) );
 		}
@@ -456,14 +459,19 @@ class Checkout_Fees {
 	 * @return string
 	 */
 	public function get_current_gateway() {
-		$current_gateway = WC()->session->chosen_payment_method;
+		$submitted_gateway = Stripe_Payment_Type::submitted_gateway();
+		$current_gateway   = '' !== $submitted_gateway ? $submitted_gateway : WC()->session->chosen_payment_method;
 		if ( '' === $current_gateway ) {
 			$current_gateway = ( ! empty( $_REQUEST['payment_method'] ) ? sanitize_text_field( wp_unslash( $_REQUEST['payment_method'] ) ) : '' );// phpcs:ignore WordPress.Security.NonceVerification
 			if ( '' === $current_gateway ) {
 				$current_gateway = ( isset( $this->last_known_current_gateway ) ? $this->last_known_current_gateway : get_option( 'woocommerce_default_gateway', '' ) );
 			}
 		}
-		if ( 'stripe' === $current_gateway ) {
+		if ( '' !== $submitted_gateway ) {
+			// Paying: ignore anything the browser says about the Stripe payment type.
+			$current_gateway = Stripe_Payment_Type::gateway_for_submission( $current_gateway );
+		} elseif ( 'stripe' === $current_gateway ) {
+			// Preview only.
 			$current_gateway = $this->resolve_stripe_apm_gateway( $current_gateway );
 		}
 		$current_gateway                  = apply_filters( 'alg_wc_checkout_current_gateway', $current_gateway );
