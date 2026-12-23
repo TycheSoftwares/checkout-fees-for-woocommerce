@@ -212,10 +212,11 @@ class Checkout_Order_Fees {
 	 */
 	public function remove_fees( $order ) {
 		if ( $order ) {
+			$legacy_titles = $this->get_legacy_fee_titles( $order );
 			foreach ( $order->get_items( 'fee' ) as $item_id => $item ) {
 				$last_added   = wc_get_order_item_meta( $item_id, '_last_added_fee' );
 				$last_added_2 = wc_get_order_item_meta( $item_id, '_last_added_fee_2' );
-				if ( $this->is_plugin_fee_item( $item ) || $last_added === $item->get_name() || $last_added_2 === $item->get_name() ) {
+				if ( $this->is_plugin_fee_item( $item, $legacy_titles ) || $last_added === $item->get_name() || $last_added_2 === $item->get_name() ) {
 					wc_delete_order_item( $item_id );
 					$order->remove_item( $item_id );
 				}
@@ -245,13 +246,80 @@ class Checkout_Order_Fees {
 	/**
 	 * Whether a fee item was created by this plugin.
 	 *
-	 * @param \WC_Order_Item_Fee $item Fee item.
+	 * @param \WC_Order_Item_Fee $item          Fee item.
+	 * @param string[]           $legacy_titles Fee names to treat as plugin fees when the item has no
+	 *                                          marker (see get_legacy_fee_titles()).
 	 * @return bool
 	 */
-	private function is_plugin_fee_item( $item ) {
-		return 'yes' === $item->get_meta( '_pgbf_fee', true )
+	private function is_plugin_fee_item( $item, $legacy_titles = array() ) {
+		if ( 'yes' === $item->get_meta( '_pgbf_fee', true )
+			|| 'yes' === $item->get_meta( '_added_by_alg_wc_cf', true )
 			|| '' !== (string) $item->get_meta( '_last_added_fee', true )
-			|| '' !== (string) $item->get_meta( '_last_added_fee_2', true );
+			|| '' !== (string) $item->get_meta( '_last_added_fee_2', true ) ) {
+			return true;
+		}
+		return ! empty( $legacy_titles ) && in_array( $item->get_name(), $legacy_titles, true );
+	}
+
+	/**
+	 * Fee names this plugin can produce, for recognising fee lines on orders created before
+	 * fee lines were marked (e.g. unpaid block-checkout orders from earlier versions).
+	 *
+	 * Only used when no fee line on the order carries a plugin marker: every order created by
+	 * this version is marked, so on those orders an unmarked line is always a manual fee.
+	 *
+	 * @param \WC_Order $order Order object.
+	 * @return string[]
+	 */
+	private function get_legacy_fee_titles( $order ) {
+		$fee_items = $order->get_items( 'fee' );
+		if ( empty( $fee_items ) ) {
+			return array();
+		}
+		foreach ( $fee_items as $item ) {
+			if ( $this->is_plugin_fee_item( $item ) ) {
+				return array();
+			}
+		}
+
+		$gateway_ids = Settings::configured_gateway_ids();
+		if ( WC()->payment_gateways() ) {
+			$gateway_ids = array_merge( $gateway_ids, array_keys( WC()->payment_gateways()->payment_gateways() ) );
+		}
+
+		$titles = array( Settings::global_fee( 'title', '' ) );
+		foreach ( array_unique( $gateway_ids ) as $gateway_id ) {
+			$args     = $this->args_manager->get_the_args_global( (string) $gateway_id );
+			$titles[] = $args['fee_text'];
+			$titles[] = $args['fee_text_2'];
+
+			if ( Settings::general( 'per_product_enabled', false ) ) {
+				foreach ( $order->get_items() as $line ) {
+					$product_id   = (int) $line->get_product_id();
+					$variation_id = (int) $line->get_variation_id();
+					if ( ! wc_get_product( $variation_id ? $variation_id : $product_id ) ) {
+						continue; // Product deleted since the order was placed.
+					}
+					$args     = $this->args_manager->get_the_args_local( (string) $gateway_id, $product_id, $variation_id, $line->get_quantity() );
+					$titles[] = $args['fee_text'];
+					$titles[] = $args['fee_text_2'];
+				}
+			}
+		}
+
+		$titles = array_filter( array_unique( array_map( 'strval', $titles ) ), 'strlen' );
+		// Outside the checkout page, a duplicate fee name is stored with a " #2" suffix (see Checkout_Fees::recheck_fee_title()).
+		foreach ( $titles as $title ) {
+			$titles[] = $title . ' #2';
+		}
+
+		/**
+		 * Filter the fee names treated as plugin fees on orders created before fee lines were marked.
+		 *
+		 * @param string[]  $titles Fee names.
+		 * @param \WC_Order $order  Order object.
+		 */
+		return (array) apply_filters( 'pgbf_lite_legacy_order_fee_titles', array_values( array_unique( $titles ) ), $order );
 	}
 
 	/**

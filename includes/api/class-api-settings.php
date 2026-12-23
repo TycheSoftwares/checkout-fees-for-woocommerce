@@ -225,7 +225,12 @@ class Api_Settings extends Api_Base {
 	public function delete_all_data( WP_REST_Request $request ): WP_REST_Response {
 		global $wpdb;
 
+		// The Pro plugin keeps its license key/status in this shared option; deleting Lite's data must not deactivate Pro.
+		$existing = get_option( self::OPTION_KEY, array() );
 		delete_option( self::OPTION_KEY );
+		if ( is_array( $existing ) && ! empty( $existing['license'] ) ) {
+			update_option( self::OPTION_KEY, array( 'license' => $existing['license'] ), false );
+		}
 		delete_option( 'pgbf_pro_gateway_settings' );
 		delete_option( 'pgbf_pro_migration_version' );
 

@@ -175,6 +175,11 @@ var tyche = {
 					tyche.plugin_deactivation.events.button_option_selection( this, modal );
 				} );
 
+				// Cancel / close links only close the modal; never follow their href.
+				modal.on( 'click', '.button-close', function( e ) {
+					e.preventDefault();
+				} );
+
 				// If the user has clicked outside the window, cancel it.
 				modal.on( 'click', function( e ) {
 					tyche.plugin_deactivation.events.button_click_outside_window( e, modal );
@@ -193,7 +198,7 @@ var tyche = {
 					response = reason.find( 'textarea, input[type="text"]' ),
 					reason_id = skip ? 0 : option.val(),
 					reason_text = skip ? 'Deactivation Reason Skipped' : reason.text().trim();
-					
+
 				if ( 0 === option.length && ! skip ) {
 					jQuery( '.ts-modal-footer p' ).css( 'display', 'inline-block' );
 					return;

@@ -210,6 +210,9 @@ class Plugin_Deactivation {
 			return $clean;
 		}
 		if ( is_string( $data ) ) {
+			// The remote template uses href="javascript:void(0);" on its buttons. wp_kses() would turn that
+			// into the relative URL "void(0);", so replace script URLs with "#" first; tyche.js handles the clicks.
+			$data = preg_replace( '/\bhref\s*=\s*(["\'])\s*javascript:[^"\']*\1/i', 'href="#"', $data );
 			return wp_kses( $data, $this->get_remote_allowed_html() );
 		}
 		if ( is_int( $data ) || is_float( $data ) || is_bool( $data ) || is_null( $data ) ) {
