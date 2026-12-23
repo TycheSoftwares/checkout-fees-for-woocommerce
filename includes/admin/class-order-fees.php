@@ -82,6 +82,8 @@ class Checkout_Order_Fees {
 			$this->do_merge_fees = Settings::general( 'merge_all_fees', false );
 
 			add_action( 'wc_ajax_update_fees', array( $this, 'update_checkout_fees_ajax' ) );
+			// Authoritative fee recalculation for the gateway actually used on the pay-for-order form.
+			add_action( 'woocommerce_before_pay_action', array( $this, 'recalculate_fees_before_pay' ), 5 );
 			add_filter( 'alg_wc_add_gateways_fees', array( $this, 'alc_wc_deposits_for_wc_compatibility' ), 10, 2 );
 			add_action( 'woocommerce_before_save_order_items', array( $this, 'alg_wc_cf_update_order_fees' ), PHP_INT_MAX, 2 );
 			add_action( 'woocommerce_order_item_fee_after_calculate_taxes', array( $this, 'alg_wc_order_item_fee_after_calculate_taxes' ), 10, 2 );
@@ -135,9 +137,8 @@ class Checkout_Order_Fees {
 		global $wp;
 		check_ajax_referer( 'update-payment-method', 'security' );
 
-		$payment_method       = isset( $_POST['payment_method'] ) ? sanitize_text_field( wp_unslash( $_POST['payment_method'] ) ) : ''; // phpcs:ignore WordPress.Security.NonceVerification
-		$order_id             = isset( $_POST['order_id'] ) ? sanitize_key( $_POST['order_id'] ): 0; // phpcs:ignore
-		$payment_method_title = isset( $_POST['payment_method_title'] ) ? sanitize_text_field( wp_unslash( $_POST['payment_method_title'] ) ) : ''; // phpcs:ignore WordPress.Security.NonceVerification
+		$payment_method = isset( $_POST['payment_method'] ) ? sanitize_text_field( wp_unslash( $_POST['payment_method'] ) ) : ''; // phpcs:ignore WordPress.Security.NonceVerification
+		$order_id       = isset( $_POST['order_id'] ) ? absint( $_POST['order_id'] ) : 0; // phpcs:ignore WordPress.Security.NonceVerification
 
 		if ( $order_id <= 0 ) {
 			wp_send_json_error( 'Invalid order ID' );
@@ -171,17 +172,22 @@ class Checkout_Order_Fees {
 		if ( ! $authorized ) {
 			wp_send_json_error( 'Unauthorized access' );
 		}
-		$add_fees = false;
-		if ( $order ) {
-			$add_fees = apply_filters( 'alg_wc_add_gateways_fees', true, $order );
-			$this->remove_fees( $order );
+
+		// Only real, enabled gateways may be used to calculate fees. The final fees are
+		// recalculated for the submitted gateway in recalculate_fees_before_pay().
+		$gateway = $this->get_available_gateway( $payment_method, false );
+		if ( ! $gateway ) {
+			wp_send_json_error( 'Invalid payment method', 400 );
 		}
+
+		$add_fees = apply_filters( 'alg_wc_add_gateways_fees', true, $order );
+		$this->remove_fees( $order );
 
 		if ( $add_fees ) {
 			$fee_matching_gateway = ( 'stripe' === $payment_method ) ? pgbf_lite()->core->resolve_stripe_apm_gateway( $payment_method ) : $payment_method;
 			$this->add_gateways_fees( $order, $fee_matching_gateway );
-			$order->set_payment_method( $payment_method );
-			$order->set_payment_method_title( $payment_method_title );
+			// Passing the gateway object sets both the ID and the gateway's own title (never a client-supplied title).
+			$order->set_payment_method( $gateway );
 			$order->save();
 		}
 
@@ -206,10 +212,11 @@ class Checkout_Order_Fees {
 	 */
 	public function remove_fees( $order ) {
 		if ( $order ) {
+			$legacy_titles = $this->get_legacy_fee_titles( $order );
 			foreach ( $order->get_items( 'fee' ) as $item_id => $item ) {
 				$last_added   = wc_get_order_item_meta( $item_id, '_last_added_fee' );
 				$last_added_2 = wc_get_order_item_meta( $item_id, '_last_added_fee_2' );
-				if ( $last_added === $item->get_name() || $last_added_2 === $item->get_name() ) {
+				if ( $this->is_plugin_fee_item( $item, $legacy_titles ) || $last_added === $item->get_name() || $last_added_2 === $item->get_name() ) {
 					wc_delete_order_item( $item_id );
 					$order->remove_item( $item_id );
 				}
@@ -226,11 +233,166 @@ class Checkout_Order_Fees {
 	 */
 	public function clear_existing_fees( $order ) {
 		foreach ( $order->get_items( 'fee' ) as $item_id => $item ) {
-			// Only remove items that match our previous fee names.
-			if ( 'Fee' === $item->get_name() ) {
+			// Only remove default-named items that this plugin created. Fee lines added
+			// manually by an admin (WooCommerce also names them "Fee") must be kept.
+			if ( 'Fee' === $item->get_name() && $this->is_plugin_fee_item( $item ) ) {
 				$order->remove_item( $item_id );
 			}
 		}
+		$order->calculate_totals();
+		$order->save();
+	}
+
+	/**
+	 * Whether a fee item was created by this plugin.
+	 *
+	 * @param \WC_Order_Item_Fee $item          Fee item.
+	 * @param string[]           $legacy_titles Fee names to treat as plugin fees when the item has no
+	 *                                          marker (see get_legacy_fee_titles()).
+	 * @return bool
+	 */
+	private function is_plugin_fee_item( $item, $legacy_titles = array() ) {
+		if ( 'yes' === $item->get_meta( '_pgbf_fee', true )
+			|| 'yes' === $item->get_meta( '_added_by_alg_wc_cf', true )
+			|| '' !== (string) $item->get_meta( '_last_added_fee', true )
+			|| '' !== (string) $item->get_meta( '_last_added_fee_2', true ) ) {
+			return true;
+		}
+		return ! empty( $legacy_titles ) && in_array( $item->get_name(), $legacy_titles, true );
+	}
+
+	/**
+	 * Fee names this plugin can produce, for recognising fee lines on orders created before
+	 * fee lines were marked (e.g. unpaid block-checkout orders from earlier versions).
+	 *
+	 * Only used when no fee line on the order carries a plugin marker: every order created by
+	 * this version is marked, so on those orders an unmarked line is always a manual fee.
+	 *
+	 * @param \WC_Order $order Order object.
+	 * @return string[]
+	 */
+	private function get_legacy_fee_titles( $order ) {
+		$fee_items = $order->get_items( 'fee' );
+		if ( empty( $fee_items ) ) {
+			return array();
+		}
+		foreach ( $fee_items as $item ) {
+			if ( $this->is_plugin_fee_item( $item ) ) {
+				return array();
+			}
+		}
+
+		$gateway_ids = Settings::configured_gateway_ids();
+		if ( WC()->payment_gateways() ) {
+			$gateway_ids = array_merge( $gateway_ids, array_keys( WC()->payment_gateways()->payment_gateways() ) );
+		}
+
+		$titles = array( Settings::global_fee( 'title', '' ) );
+		foreach ( array_unique( $gateway_ids ) as $gateway_id ) {
+			$args     = $this->args_manager->get_the_args_global( (string) $gateway_id );
+			$titles[] = $args['fee_text'];
+			$titles[] = $args['fee_text_2'];
+
+			if ( Settings::general( 'per_product_enabled', false ) ) {
+				foreach ( $order->get_items() as $line ) {
+					$product_id   = (int) $line->get_product_id();
+					$variation_id = (int) $line->get_variation_id();
+					if ( ! wc_get_product( $variation_id ? $variation_id : $product_id ) ) {
+						continue; // Product deleted since the order was placed.
+					}
+					$args     = $this->args_manager->get_the_args_local( (string) $gateway_id, $product_id, $variation_id, $line->get_quantity() );
+					$titles[] = $args['fee_text'];
+					$titles[] = $args['fee_text_2'];
+				}
+			}
+		}
+
+		$titles = array_filter( array_unique( array_map( 'strval', $titles ) ), 'strlen' );
+		// Outside the checkout page, a duplicate fee name is stored with a " #2" suffix (see Checkout_Fees::recheck_fee_title()).
+		foreach ( $titles as $title ) {
+			$titles[] = $title . ' #2';
+		}
+
+		/**
+		 * Filter the fee names treated as plugin fees on orders created before fee lines were marked.
+		 *
+		 * @param string[]  $titles Fee names.
+		 * @param \WC_Order $order  Order object.
+		 */
+		return (array) apply_filters( 'pgbf_lite_legacy_order_fee_titles', array_values( array_unique( $titles ) ), $order );
+	}
+
+	/**
+	 * Create a fee item that is marked as created by this plugin.
+	 *
+	 * @return \WC_Order_Item_Fee
+	 */
+	private function new_fee_item() {
+		$item_fee = new \WC_Order_Item_Fee();
+		$item_fee->add_meta_data( '_pgbf_fee', 'yes', true );
+		return $item_fee;
+	}
+
+	/**
+	 * Return the gateway object for a valid gateway ID, false otherwise.
+	 *
+	 * @param string $gateway_id     Gateway ID.
+	 * @param bool   $only_available True: gateway must be in the available list (same check WooCommerce
+	 *                               uses when paying). False: gateway only needs to be enabled – used by
+	 *                               the order-pay preview AJAX, which runs outside the pay-page context
+	 *                               where some gateways cannot evaluate their availability rules.
+	 * @return \WC_Payment_Gateway|false
+	 */
+	private function get_available_gateway( $gateway_id, $only_available = true ) {
+		if ( '' === $gateway_id || ! WC()->payment_gateways() ) {
+			return false;
+		}
+		if ( $only_available ) {
+			$gateways = WC()->payment_gateways()->get_available_payment_gateways();
+			return isset( $gateways[ $gateway_id ] ) ? $gateways[ $gateway_id ] : false;
+		}
+		$gateways = WC()->payment_gateways()->payment_gateways();
+		if ( isset( $gateways[ $gateway_id ] ) && 'yes' === $gateways[ $gateway_id ]->enabled ) {
+			return $gateways[ $gateway_id ];
+		}
+		return false;
+	}
+
+	/**
+	 * Recalculate gateway fees for the gateway actually submitted on the
+	 * pay-for-order form, right before WooCommerce processes the payment.
+	 *
+	 * The order-pay AJAX call (update_fees) is only a preview; this makes sure the
+	 * order can never be paid with fees that belong to a different gateway.
+	 *
+	 * @param \WC_Order $order Order being paid.
+	 */
+	public function recalculate_fees_before_pay( $order ) {
+		if ( ! $order instanceof \WC_Order || ! $order->needs_payment() ) {
+			return;
+		}
+
+		// phpcs:ignore WordPress.Security.NonceVerification.Missing -- Nonce is verified by WC_Form_Handler::pay_action().
+		$payment_method = isset( $_POST['payment_method'] ) ? wc_clean( wp_unslash( $_POST['payment_method'] ) ) : '';
+		if ( ! $this->get_available_gateway( $payment_method ) ) {
+			return; // WooCommerce rejects an invalid payment method itself.
+		}
+
+		$this->remove_fees( $order );
+
+		if ( apply_filters( 'alg_wc_add_gateways_fees', true, $order ) ) {
+			$fee_matching_gateway = ( 'stripe' === $payment_method ) ? pgbf_lite()->core->resolve_stripe_apm_gateway( $payment_method ) : $payment_method;
+			$this->add_gateways_fees( $order, $fee_matching_gateway );
+		}
+
+		// WooCommerce sets the payment method after this hook; record the Stripe fee gateway now
+		// so it can be verified against the real charge (see Checkout_Fees::verify_stripe_fee_gateway()).
+		if ( 'stripe' === $payment_method ) {
+			$order->update_meta_data( '_pgbf_stripe_fee_gateway', pgbf_lite()->core->resolve_stripe_apm_gateway( 'stripe' ) );
+		} else {
+			$order->delete_meta_data( '_pgbf_stripe_fee_gateway' );
+		}
+
 		$order->calculate_totals();
 		$order->save();
 	}
@@ -299,7 +461,7 @@ class Checkout_Order_Fees {
 						'tax_class' => '',
 					);
 				} else {
-					$item_fee = new \WC_Order_Item_Fee();
+					$item_fee = $this->new_fee_item();
 					$item_fee->set_name( $global_title );
 					$item_fee->set_amount( $global_fee );
 					$item_fee->set_total( $global_fee );
@@ -322,7 +484,7 @@ class Checkout_Order_Fees {
 				}
 			}
 			if ( ! empty( $merged_fee ) ) {
-				$item_fee = new \WC_Order_Item_Fee();
+				$item_fee = $this->new_fee_item();
 				$item_fee->set_name( $merged_fee['title'] );
 				$item_fee->set_amount( $merged_fee['value'] );
 				$item_fee->set_total( $merged_fee['value'] );
@@ -388,7 +550,7 @@ class Checkout_Order_Fees {
 					);
 				} else {
 					$this->fees_added[] = $args['fee_text'];
-					$item_fee = new \WC_Order_Item_Fee();
+					$item_fee = $this->new_fee_item();
 					$item_fee->set_name( $args['fee_text'] );
 					$item_fee->set_amount( $final_fee_to_add );
 					$item_fee->set_tax_class( $tax_class_slug );
@@ -416,7 +578,7 @@ class Checkout_Order_Fees {
 					);
 				} else {
 					$this->fees_added[] = $args['fee_text_2'];
-					$item_fee = new \WC_Order_Item_Fee();
+					$item_fee = $this->new_fee_item();
 					$item_fee->set_name( $args['fee_text_2'] );
 					$item_fee->set_amount( $final_fee_to_add_2 );
 					$item_fee->set_tax_class( $tax_class_slug );

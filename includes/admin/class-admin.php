@@ -104,8 +104,13 @@ class Admin {
 			}
 		}
 
-		// Delete new unified option keys.
+		// Delete new unified option keys. The Pro plugin keeps its license key/status in
+		// pgbf_pro_settings; keep it so deleting Lite's data does not deactivate Pro.
+		$existing_settings = get_option( 'pgbf_pro_settings', array() );
 		delete_option( 'pgbf_pro_settings' );
+		if ( is_array( $existing_settings ) && ! empty( $existing_settings['license'] ) ) {
+			update_option( 'pgbf_pro_settings', array( 'license' => $existing_settings['license'] ), false );
+		}
 		delete_option( 'pgbf_pro_gateway_settings' );
 
 		do_action( 'pgbf_pro_all_data_deleted' );

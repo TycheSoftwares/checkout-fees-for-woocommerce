@@ -22,36 +22,8 @@ class CF_Plugin_Tracking {
 	 */
 	public function __construct() {
 		add_action( 'admin_footer', array( $this, 'ts_admin_notices_scripts' ) );
-		add_action( 'admin_init', array( $this, 'ts_reset_tracking_setting' ) );
 		add_action( 'pgbf_pro_init_tracker_completed', array( __CLASS__, 'init_tracker_completed' ), 10, 2 );
 		add_filter( 'pgbf_pro_ts_tracker_data', array( __NAMESPACE__ . '\\Tracking_Functions', 'cf_pro_plugin_tracking_data' ), 10, 1 );
-		add_filter( 'woocommerce_reset_settings_alg_checkout_fees', array( $this, 'ts_tracking_reset_option' ), 10, 2 );
-	}
-
-	/**
-	 * Add reset tracking option on general settings.
-	 *
-	 * @param array  $settings Settings.
-	 * @param string $current_section Current section.
-	 *
-	 * @return array
-	 */
-	public function ts_tracking_reset_option( $settings, $current_section ) {
-
-		if ( 'general' === $current_section || '' === $current_section ) {
-			$reset_usage_tracking = array(
-				'name'        => __( 'Reset usage tracking', 'checkout-fees-for-woocommerce' ),
-				'type'        => 'link',
-				'desc'        => __( 'This will reset your usage tracking settings, causing it to show the opt-in banner again and not sending any data', 'checkout-fees-for-woocommerce' ),
-				'button_text' => 'Reset',
-				'desc_tip'    => true,
-				'class'       => 'button-secondary reset_tracking',
-				'id'          => 'ts_reset_tracking',
-			);
-			array_splice( $settings, 2, 0, array( $reset_usage_tracking ) );
-		}
-
-		return $settings;
 	}
 
 	/**
@@ -81,21 +53,6 @@ class CF_Plugin_Tracking {
 				'tracking_notice'     => $nonce,
 			)
 		);
-	}
-
-	/**
-	 * This function reset the tracking settings.
-	 *
-	 * @hook ts_reset_tracking_setting
-	 *
-	 * @since 2.9.0
-	 */
-	public static function ts_reset_tracking_setting() {
-		if ( isset( $_GET ['ts_action'] ) && 'reset_tracking' == $_GET ['ts_action'] ) { // phpcs:ignore
-			Plugin_Tracking::reset_tracker_setting( 'pgbf_lite' );
-			$ts_url = remove_query_arg( 'ts_action' );
-			wp_safe_redirect( $ts_url );
-		}
 	}
 
 	/**
