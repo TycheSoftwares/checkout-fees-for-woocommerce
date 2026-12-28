@@ -109,6 +109,15 @@ class Settings {
 	}
 
 	/**
+	 * IDs of all gateways that have fee settings stored.
+	 *
+	 * @return string[]
+	 */
+	public static function configured_gateway_ids(): array {
+		return array_map( 'strval', array_keys( self::gateway_settings() ) );
+	}
+
+	/**
 	 * Load and cache the gateway settings option with persistent cache.
 	 *
 	 * @return array
